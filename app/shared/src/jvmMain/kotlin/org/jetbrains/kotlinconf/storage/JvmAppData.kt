@@ -1,6 +1,14 @@
 package org.jetbrains.kotlinconf.storage
 
 import java.io.File
+import java.io.IOException
+import java.nio.file.FileVisitResult
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.Locale
 
 private const val APP_DIR_NAME = "KotlinConf"
 private const val FILES_DIR_NAME = "files"
@@ -23,13 +31,13 @@ internal fun jvmAppDataDir(
     userHome: String,
     env: Map<String, String>,
 ): File {
-    val os = osName.lowercase()
+    val os = osName.lowercase(Locale.ROOT)
     val home = File(userHome)
     return when {
         os.contains("mac") || os.contains("darwin") ->
             File(home, "Library/Application Support/$APP_DIR_NAME")
         os.contains("win") -> {
-            val appData = env["APPDATA"]?.takeIf { it.isNotBlank() }
+            val appData = env["APPDATA"]?.takeIf { it.isNotBlank() && File(it).isAbsolute }
             val base = if (appData != null) File(appData) else File(home, "AppData/Roaming")
             File(base, APP_DIR_NAME)
         }
@@ -56,21 +64,49 @@ internal fun prepareJvmFilesDir(
 }
 
 internal fun migrateLegacyFiles(legacyFilesDir: File, targetFilesDir: File) {
-    val legacy = legacyFilesDir.canonicalFile
-    val target = targetFilesDir.canonicalFile
-    if (legacy == target) return
-    if (!legacy.isDirectory) return
-    if (File(target, STORE_FILE_NAME).exists()) return
-
-    target.mkdirs()
-    legacy.walkTopDown().forEach { source ->
-        if (source == legacy) return@forEach
-        val destination = File(target, source.relativeTo(legacy).path)
-        if (source.isDirectory) {
-            destination.mkdirs()
-        } else if (!destination.exists()) {
-            destination.parentFile?.mkdirs()
-            source.copyTo(destination, overwrite = false)
-        }
+    try {
+        migrateLegacyFilesOrThrow(legacyFilesDir, targetFilesDir)
+    } catch (_: IOException) {
+        // Best effort: a bad legacy tree must not block startup.
     }
+}
+
+private fun migrateLegacyFilesOrThrow(legacyFilesDir: File, targetFilesDir: File) {
+    val legacyPath = legacyFilesDir.toPath()
+    if (Files.isSymbolicLink(legacyPath)) return
+    if (!Files.isRegularFile(legacyPath.resolve(STORE_FILE_NAME), LinkOption.NOFOLLOW_LINKS)) return
+
+    val legacy = legacyPath.toAbsolutePath().normalize()
+    val target = targetFilesDir.toPath().toAbsolutePath().normalize()
+    if (legacy.startsWith(target) || target.startsWith(legacy)) return
+    if (Files.exists(target.resolve(STORE_FILE_NAME), LinkOption.NOFOLLOW_LINKS)) return
+
+    Files.createDirectories(target)
+    Files.walkFileTree(legacy, object : SimpleFileVisitor<Path>() {
+        override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+            if (dir != legacy && Files.isSymbolicLink(dir)) {
+                return FileVisitResult.SKIP_SUBTREE
+            }
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+            if (Files.isSymbolicLink(file)) return FileVisitResult.CONTINUE
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) return FileVisitResult.CONTINUE
+
+            val destination = target.resolve(legacy.relativize(file))
+            if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) return FileVisitResult.CONTINUE
+
+            try {
+                destination.parent?.let { Files.createDirectories(it) }
+                Files.copy(file, destination, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: IOException) {
+                // Skip this file and keep migrating the rest.
+            }
+            return FileVisitResult.CONTINUE
+        }
+
+        override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult =
+            FileVisitResult.CONTINUE
+    })
 }

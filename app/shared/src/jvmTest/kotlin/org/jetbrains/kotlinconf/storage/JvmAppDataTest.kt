@@ -2,6 +2,7 @@ package org.jetbrains.kotlinconf.storage
 
 import java.io.File
 import java.nio.file.Files
+import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -69,6 +70,38 @@ class JvmAppDataTest {
     }
 
     @Test
+    fun windows_ignores_relative_appdata() {
+        val dir = jvmFilesDir(
+            osName = "Windows 11",
+            userHome = "/Users/ada",
+            env = mapOf("APPDATA" to "relative-appdata"),
+        )
+        assertEquals(
+            File("/Users/ada/AppData/Roaming/KotlinConf/files").path,
+            dir.path,
+        )
+    }
+
+    @Test
+    fun windows_os_name_uses_root_locale() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            val dir = jvmFilesDir(
+                osName = "WINDOWS",
+                userHome = "/Users/ada",
+                env = mapOf("APPDATA" to "/Users/ada/AppData/Roaming"),
+            )
+            assertEquals(
+                File("/Users/ada/AppData/Roaming/KotlinConf/files").path,
+                dir.path,
+            )
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
     fun linux_ignores_relative_xdg_data_home() {
         val dir = jvmFilesDir(
             osName = "Linux",
@@ -103,6 +136,64 @@ class JvmAppDataTest {
             assertTrue(File(legacy, "store.properties").exists())
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migration_skips_legacy_directory_without_store_properties() {
+        val root = Files.createTempDirectory("jvm-app-data").toFile()
+        try {
+            val legacy = File(root, "legacy/files")
+            val target = File(root, "target/files")
+            File(legacy, "unrelated.txt").apply {
+                parentFile.mkdirs()
+                writeText("not app data")
+            }
+
+            migrateLegacyFiles(legacy, target)
+
+            assertFalse(target.exists())
+            assertFalse(File(target, "unrelated.txt").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun migration_skips_symlinks_inside_legacy_directory() {
+        val root = Files.createTempDirectory("jvm-app-data").toFile()
+        val outside = Files.createTempDirectory("jvm-app-data-outside").toFile()
+        try {
+            val legacy = File(root, "legacy/files")
+            val target = File(root, "target/files")
+            File(legacy, "store.properties").apply {
+                parentFile.mkdirs()
+                writeText("userId=legacy-user")
+            }
+            File(legacy, "2025/keep.md").apply {
+                parentFile.mkdirs()
+                writeText("keep me")
+            }
+
+            val outsideFile = File(outside, "secret.txt").apply { writeText("secret") }
+            val outsideDir = File(outside, "secret-dir").apply { mkdirs() }
+            File(outsideDir, "nested.txt").writeText("nested secret")
+
+            Files.createSymbolicLink(File(legacy, "linked-file.txt").toPath(), outsideFile.toPath())
+            Files.createSymbolicLink(File(legacy, "linked-dir").toPath(), outsideDir.toPath())
+
+            migrateLegacyFiles(legacy, target)
+
+            assertEquals("userId=legacy-user", File(target, "store.properties").readText())
+            assertEquals("keep me", File(target, "2025/keep.md").readText())
+            assertFalse(File(target, "linked-file.txt").exists())
+            assertFalse(File(target, "linked-dir").exists())
+            assertFalse(File(target, "linked-dir/nested.txt").exists())
+        } finally {
+            File(root, "legacy/files/linked-file.txt").toPath().let { Files.deleteIfExists(it) }
+            File(root, "legacy/files/linked-dir").toPath().let { Files.deleteIfExists(it) }
+            root.deleteRecursively()
+            outside.deleteRecursively()
         }
     }
 
