@@ -10,6 +10,7 @@ import dev.zacsweers.metro.SingleIn
 import org.jetbrains.kotlinconf.EmptyLocalNotificationService
 import org.jetbrains.kotlinconf.LocalNotificationService
 import org.jetbrains.kotlinconf.storage.createSettings
+import org.jetbrains.kotlinconf.storage.jvmFilesDir
 
 @BindingContainer
 @ContributesTo(AppScope::class)
@@ -22,7 +23,7 @@ object JvmBindings {
     @Provides
     @SingleIn(AppScope::class)
     @FileStorageDir
-    fun provideFileStorageDir(): String = "files"
+    fun provideFileStorageDir(): String = jvmFilesDir().absolutePath
 
     @Provides
     @SingleIn(AppScope::class)
